@@ -7,12 +7,97 @@ local introShouldPlay = true
 local THEME_ACCENT = Color3.fromRGB(70, 255, 140) -- Aroosh green
 
 -- ============================
--- BAT HIT FIX (equip + touchinterest + multi-activate)
+-- BAT HIT FIX + CONFUSER RESIST (spin/vibrate/desync movement)
 -- ============================
 _G.__ArooshHitFix = _G.__ArooshHitFix or {}
 do
 	local H = _G.__ArooshHitFix
 	H.graceUntil = 0
+	-- Per-target position history to average out confuser jitter
+	H._hist = H._hist or {} -- [player] = { {t=, p=}, ... }
+	H.HIST_MAX = 10
+	H.HIST_WINDOW = 0.18 -- seconds
+	function H._key(plrOrRoot)
+		if typeof(plrOrRoot) == "Instance" then
+			if plrOrRoot:IsA("Player") then return plrOrRoot.UserId end
+			local ch = plrOrRoot.Parent
+			local plr = ch and game:GetService("Players"):GetPlayerFromCharacter(ch)
+			return plr and plr.UserId or tostring(plrOrRoot)
+		end
+		return tostring(plrOrRoot)
+	end
+	function H.pushSample(root)
+		if not root then return end
+		local key = H._key(root)
+		local bucket = H._hist[key]
+		if not bucket then bucket = {}; H._hist[key] = bucket end
+		local pos = root.Position
+		pcall(function()
+			local ok, cf = pcall(root.GetRenderCFrame, root)
+			if ok and cf then pos = cf.Position end
+		end)
+		local now = tick()
+		table.insert(bucket, { t = now, p = pos })
+		while #bucket > H.HIST_MAX or (#bucket > 0 and now - bucket[1].t > H.HIST_WINDOW) do
+			table.remove(bucket, 1)
+		end
+	end
+	function H.stablePosition(root)
+		if not root then return nil end
+		H.pushSample(root)
+		local key = H._key(root)
+		local bucket = H._hist[key]
+		if not bucket or #bucket == 0 then return root.Position end
+		-- Median-ish: average of samples, reject outliers far from median of first/last
+		local sum = Vector3.zero
+		for _, s in ipairs(bucket) do sum = sum + s.p end
+		local avg = sum / #bucket
+		-- If single-frame position is crazy far from avg (confuser snap), trust avg
+		local live = root.Position
+		pcall(function()
+			local ok, cf = pcall(root.GetRenderCFrame, root)
+			if ok and cf then live = cf.Position end
+		end)
+		if (live - avg).Magnitude > 12 then
+			return avg -- confuser desync spike
+		end
+		-- Blend live render with average so we still track real motion
+		return avg:Lerp(live, 0.35)
+	end
+	function H.stableVelocity(root)
+		if not root then return Vector3.zero end
+		local key = H._key(root)
+		local bucket = H._hist[key]
+		if not bucket or #bucket < 2 then
+			local v = Vector3.zero
+			pcall(function() v = root.AssemblyLinearVelocity end)
+			-- clamp insane confuser spin velocities
+			if v.Magnitude > 140 then v = v.Unit * 140 end
+			return v
+		end
+		local first, last = bucket[1], bucket[#bucket]
+		local dt = math.max(last.t - first.t, 1/240)
+		local v = (last.p - first.p) / dt
+		if v.Magnitude > 140 then v = v.Unit * 140 end
+		return v
+	end
+	function H.isConfuserLike(root)
+		if not root then return false end
+		local key = H._key(root)
+		local bucket = H._hist[key]
+		if not bucket or #bucket < 4 then return false end
+		-- High position variance in short window = vibrate/spin confuser
+		local sum = Vector3.zero
+		for _, s in ipairs(bucket) do sum = sum + s.p end
+		local avg = sum / #bucket
+		local var = 0
+		for _, s in ipairs(bucket) do var = var + (s.p - avg).Magnitude end
+		var = var / #bucket
+		local ang = 0
+		pcall(function() ang = root.AssemblyAngularVelocity.Magnitude end)
+		return var > 3.5 or ang > 25
+	end
+
 	function H.markMedusaGrace(sec)
 		H.graceUntil = tick() + (sec or 2.0)
 	end
@@ -64,7 +149,7 @@ do
 		local handle = bat:FindFirstChild("Handle") or bat:FindFirstChildWhichIsA("BasePart")
 		if not handle then return end
 		local function bump(part)
-			if not part then return end
+			if not part or not part:IsA("BasePart") then return end
 			pcall(function()
 				firetouchinterest(handle, part, 0)
 				firetouchinterest(handle, part, 1)
@@ -73,8 +158,19 @@ do
 		bump(targetRoot)
 		local parent = targetRoot.Parent
 		if parent then
-			for _, n in ipairs({"UpperTorso", "Torso", "Head", "HumanoidRootPart", "LowerTorso"}) do
+			-- Full body spray — confusers desync HRP but limbs still touchable
+			for _, n in ipairs({
+				"HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso", "Head",
+				"Left Arm", "Right Arm", "Left Leg", "Right Leg",
+				"LeftUpperArm", "RightUpperArm", "LeftLowerArm", "RightLowerArm",
+				"LeftHand", "RightHand", "LeftUpperLeg", "RightUpperLeg",
+				"LeftLowerLeg", "RightLowerLeg", "LeftFoot", "RightFoot",
+			}) do
 				bump(parent:FindFirstChild(n))
+			end
+			-- Any other BasePart on character (accessories rarely, but safe)
+			for _, d in ipairs(parent:GetChildren()) do
+				if d:IsA("BasePart") then bump(d) end
 			end
 		end
 	end
@@ -105,9 +201,13 @@ do
 			local hum = char:FindFirstChildOfClass("Humanoid")
 			if hum then pcall(function() hum:EquipTool(bat) end) end
 		end
+		local confused = targetRoot and H.isConfuserLike(targetRoot)
+		if confused then spam = spam + 4 end
 		for _ = 1, spam do
 			pcall(function() bat:Activate() end)
 			H.fireTouch(bat, targetRoot)
+			-- second touch pass on confuser frames
+			if confused then H.fireTouch(bat, targetRoot) end
 			local remote = bat:FindFirstChildWhichIsA("RemoteEvent", true)
 			if remote then pcall(function() remote:FireServer() end) end
 		end
@@ -1178,6 +1278,8 @@ print("[Aroosh] Intro loaded · BANGLADESH ON TOP")
 	StretchIntensity = 0.75,
 	CypherAimbotApproachSpeed = 78,
 	BatV2Speed = 80,
+	HitCircleRadius = 15,
+	HitCircleColor = "Lime",
 	BodyLockRange = 20,
 	AutoTPDownHeight = 20,
 	AutoPlayBoost = 59,
@@ -1214,6 +1316,7 @@ print("[Aroosh] Intro loaded · BANGLADESH ON TOP")
 	["Speed Boost"] = nil,
 	["Aimbot"] = nil,
 	["Bat V2"] = nil,
+	["Hit Circle"] = nil,
 	["Anti Bat"] = nil,
 	["Carry Speed"] = nil,
 	-- Mini UI keybinds (unified)
@@ -1713,6 +1816,7 @@ end
 	toggleDefaults["Medusa Counter"] = false
 	toggleDefaults["Aimbot"] = false
 	toggleDefaults["Bat V2"] = false
+	toggleDefaults["Hit Circle"] = false
 	toggleDefaults["Lagger Aimbot"] = false
 	toggleDefaults["Autoplay"] = false
 	toggleDefaults["Drop"] = false
@@ -3109,6 +3213,8 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 
 	local function startAntiBat()
 		stopAntiBat()
+		-- Runs while walking/running too: metatable spoof always on;
+		-- real velocity write is lighter when moving so speed isn't cancelled.
 		antiBatState.conn = RunService.Heartbeat:Connect(function()
 			if not toggleStates["Anti Bat"] then return end
 			local char = Player.Character
@@ -3133,21 +3239,43 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 				end)
 			end
 
-			local mag = (os.clock() < antiBatState.ragdollBoostUntil) and AB_RAGDOLL or math.random(AB_LOW, AB_HIGH)
 			local ok, vel = pcall(function() return root.AssemblyLinearVelocity end)
 			if not ok or not vel then return end
-			local keepXZ = Vector3.new(vel.X, 0, vel.Z)
+
+			local moveMag = 0
+			if hum then
+				pcall(function() moveMag = hum.MoveDirection.Magnitude end)
+			end
+			local horiz = Vector3.new(vel.X, 0, vel.Z)
+			local isMoving = moveMag > 0.05 or horiz.Magnitude > 8
+
+			local mag = (os.clock() < antiBatState.ragdollBoostUntil) and AB_RAGDOLL or math.random(AB_LOW, AB_HIGH)
 			local angle = math.rad(math.random(0, 360))
+			-- Fake velocity for other scripts reading your root (aimbot prediction)
 			local fake = Vector3.new(math.cos(angle) * mag, vel.Y, math.sin(angle) * mag)
 			antiBatState.fakeLinear = fake
+			antiBatState.fakeAngular = Vector3.new(math.random(-80, 80), math.random(-120, 120), math.random(-80, 80))
 			antiBatState.hookRoot = root
-			if not pcall(function() root.AssemblyLinearVelocity = fake end) then return end
-			RunService.RenderStepped:Wait()
-			if root and root.Parent then
+
+			if isMoving then
+				-- WHILE RUNNING: do NOT stomp real velocity (keeps speed).
+				-- Only metatable spoof + tiny impulse so bat aimbots still miss.
 				pcall(function()
-					local y = root.AssemblyLinearVelocity.Y
-					root.AssemblyLinearVelocity = Vector3.new(keepXZ.X, y, keepXZ.Z)
+					-- Micro-jitter on XZ without wiping move direction
+					local jitter = Vector3.new(math.cos(angle) * 3, 0, math.sin(angle) * 3)
+					local keep = horiz.Magnitude > 0.5 and horiz or Vector3.zero
+					root.AssemblyLinearVelocity = Vector3.new(keep.X + jitter.X, vel.Y, keep.Z + jitter.Z)
 				end)
+			else
+				-- STATIONARY / steal: full desync write (original VX7 style)
+				if not pcall(function() root.AssemblyLinearVelocity = fake end) then return end
+				RunService.RenderStepped:Wait()
+				if root and root.Parent then
+					pcall(function()
+						local y = root.AssemblyLinearVelocity.Y
+						root.AssemblyLinearVelocity = Vector3.new(horiz.X, y, horiz.Z)
+					end)
+				end
 			end
 		end)
 	end
@@ -3404,9 +3532,8 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 	end
 
 	-- ==================== SPEED BOOST ====================
+	-- Speex / MVP style: RenderStepped hard velocity write + S2 read spoof
 	do
-	-- Bubble Hub speed motor: direct velocity write, RenderStepped only
-	-- Y nativa intacta, S2 spoof lectura externa limitada a 20.
 	local oldSpeedState = _G.__CrystalSpeedSpoofState
 	if type(oldSpeedState) == "table" then oldSpeedState.enabled = false end
 	local s2State = _G.__CrystalS2SpeedState
@@ -3429,6 +3556,7 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 		return root
 	end
 
+	-- Speex-style: hide real speed from game scripts (cap read to 20)
 	local function hookVelHRP(root)
 		if not root then return end
 		s2State.root = root
@@ -3469,60 +3597,65 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart")
 		if humanoid and root and humanoid.MoveDirection.Magnitude <= 0.05 then
-			root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y, 0)
+			local y = root.AssemblyLinearVelocity.Y
+			root.AssemblyLinearVelocity = Vector3.new(0, y, 0)
 		end
 	end
-	local isRagdollState = (function(hum)
+
+	local function isRagdollState(hum)
 		if not hum then return true end
 		local st = hum:GetState()
 		return hum.PlatformStand or st == Enum.HumanoidStateType.Physics
 			or st == Enum.HumanoidStateType.Ragdoll or st == Enum.HumanoidStateType.FallingDown
-	end)
-	local getTargetSpeed = (function(isStealing)
-		if shouldUseStealSpeed(isStealing) then return getSelectedStealSpeed() end
-		return getSelectedBoostSpeed()
-	end)
-	local function stopSpeedBoost()
-		if _G.__speedBoostConn then _G.__speedBoostConn:Disconnect(); _G.__speedBoostConn = nil end
-		if _G.__speedBoostHBConn then _G.__speedBoostHBConn:Disconnect(); _G.__speedBoostHBConn = nil end
-		resetSpeedMovement()
 	end
-	-- Adapt + Zurich hybrid: hard velocity write + blend vs server pullback
-	-- Bubble Zurich speed: direct horizontal velocity, native Y, S2 read spoof
+
+	-- Live GUI speeds (Aroosh speedValues + modes)
+	local function getTargetSpeed(isStealing)
+		if shouldUseStealSpeed(isStealing) then
+			return tonumber(getSelectedStealSpeed()) or tonumber(speedValues.NormalSteal) or tonumber(carrySpeed) or 29
+		end
+		return tonumber(getSelectedBoostSpeed()) or tonumber(speedValues.NormalBoost) or tonumber(normalSpeed) or 60
+	end
+
+	-- Speex motor: direct velocity write every RenderStepped
 	local function applyVelocitySpeed(direction, speed)
 		local character = Player.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart")
 		if not humanoid or not root or humanoid.Health <= 0 then return end
-		if type(speed) ~= "number" or speed ~= speed or speed <= 0 or speed == math.huge then return end
-
-		local verticalVelocity = root.AssemblyLinearVelocity.Y
+		speed = tonumber(speed)
+		if not speed or speed ~= speed or speed <= 0 or speed == math.huge then return end
 		if _G._ZurichHub_MovementBlocked == true or _G._CrystalHub_MovementBlocked == true
 			or _G._BubbleHub_MovementBlocked == true then
-			root.AssemblyLinearVelocity = Vector3.new(0, math.min(verticalVelocity, 0), 0)
+			local y = root.AssemblyLinearVelocity.Y
+			root.AssemblyLinearVelocity = Vector3.new(0, math.min(y, 0), 0)
 			return
 		end
+		local y = root.AssemblyLinearVelocity.Y
 		if direction and direction.Magnitude > 0.05 then
 			pcall(function()
 				if root.SetNetworkOwner then root:SetNetworkOwner(Player) end
 			end)
-			local unit = direction.Unit
-			root.AssemblyLinearVelocity = Vector3.new(unit.X * speed, verticalVelocity, unit.Z * speed)
+			local u = Vector3.new(direction.X, 0, direction.Z)
+			if u.Magnitude < 0.05 then return end
+			u = u.Unit
+			root.AssemblyLinearVelocity = Vector3.new(u.X * speed, y, u.Z * speed)
 		else
-			root.AssemblyLinearVelocity = Vector3.new(0, verticalVelocity, 0)
+			root.AssemblyLinearVelocity = Vector3.new(0, y, 0)
 		end
 	end
+
 	local function speedBoostStep()
 		if not toggleStates["Speed Boost"] then return end
 		local character = Player.Character
 		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
 		local root = character and character:FindFirstChild("HumanoidRootPart")
 		if not humanoid or not root or humanoid.Health <= 0 then return end
-		-- Autoplay, TP Bat y los aimbots son dueños directos de la velocidad.
+		-- Aimbots / TP own velocity
 		if toggleStates["Autoplay"] or toggleStates["TP Bat"]
 			or toggleStates["Aimbot"] or toggleStates["Bat V2"] or toggleStates["Lagger Aimbot"]
+			or toggleStates["Hit Circle"]
 			or _G.dropActive or _G.IsDropping then
-			resetSpeedMovement()
 			return
 		end
 		if isRagdollState(humanoid) then
@@ -3530,31 +3663,40 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 			return
 		end
 		if s2State.root ~= root or not s2State.velChecked[root] then
-			lastMoveDir = Vector3.zero
 			setupVelChecked(character)
 			hookVelHRP(root)
 		end
 		s2State.enabled = true
-		local direction
-		if humanoid.MoveDirection.Magnitude > 0 then
-			lastMoveDir = humanoid.MoveDirection
+		local direction = nil
+		if humanoid.MoveDirection.Magnitude > 0.05 then
 			direction = humanoid.MoveDirection
-		elseif lastMoveDir.Magnitude > 0 then
-			for key in pairs(MOVE_KEYS) do
-				if UserInputService:IsKeyDown(key) then
-					direction = lastMoveDir
-					break
-				end
-			end
+			lastMoveDir = direction
+		else
+			lastMoveDir = Vector3.zero
 		end
 		local selectedSpeed = getTargetSpeed(Player:GetAttribute("Stealing") == true)
-		applyVelocitySpeed(direction, tonumber(selectedSpeed) or 16)
+		applyVelocitySpeed(direction, selectedSpeed)
 	end
+
+	local function stopSpeedBoost()
+		if _G.__speedBoostConn then
+			pcall(function() _G.__speedBoostConn:Disconnect() end)
+			_G.__speedBoostConn = nil
+		end
+		if _G.__speedBoostHBConn then
+			pcall(function() _G.__speedBoostHBConn:Disconnect() end)
+			_G.__speedBoostHBConn = nil
+		end
+		s2State.enabled = false
+		resetSpeedMovement()
+	end
+
 	local function startSpeedBoost()
 		stopSpeedBoost()
-		-- Bubble: RenderStepped only (same as Bubble Hub)
+		-- Speex: RenderStepped (same as Speex Hub)
 		_G.__speedBoostConn = RunService.RenderStepped:Connect(speedBoostStep)
 	end
+
 	local function applySpeedBoostNow()
 		if not toggleStates["Speed Boost"] then return end
 		local character = Player.Character
@@ -3563,6 +3705,7 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 		local direction = hum.MoveDirection.Magnitude > 0.05 and hum.MoveDirection or nil
 		applyVelocitySpeed(direction, getTargetSpeed(Player:GetAttribute("Stealing") == true))
 	end
+
 	local function refreshSpeedBoost()
 		if toggleStates["Speed Boost"] then startSpeedBoost() else stopSpeedBoost() end
 	end
@@ -3590,6 +3733,7 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 		s2State.root = nil
 		s2State.velChecked = setmetatable({}, { __mode = "k" })
 	end))
+
 	FeatureToggles["Speed Boost"] = function()
 	if carrySpeedMode == "v2" then
 	-- v2: Speed Boost key cycles between normal speed and carry speed
@@ -6463,19 +6607,41 @@ if toggleStates["Medusa Counter"] then
 	local targetCFrame = markerCFrame or visualTargetCFrame
 	local targetPosition = targetCFrame.Position
 
-	-- TRACK FIX: light prediction so we stick to moving / laggy targets
-	local targetVel = Vector3.zero
-	if visualTarget then
-		pcall(function() targetVel = visualTarget.AssemblyLinearVelocity end)
+	-- TRACK FIX + CONFUSER RESIST: average position, clamp wild velocity
+	if visualTarget and _G.__ArooshHitFix and _G.__ArooshHitFix.stablePosition then
+		targetPosition = _G.__ArooshHitFix.stablePosition(visualTarget) or targetPosition
 	end
+	local targetVel = Vector3.zero
+	if visualTarget and _G.__ArooshHitFix and _G.__ArooshHitFix.stableVelocity then
+		targetVel = _G.__ArooshHitFix.stableVelocity(visualTarget)
+	elseif visualTarget then
+		pcall(function() targetVel = visualTarget.AssemblyLinearVelocity end)
+		if targetVel.Magnitude > 140 then targetVel = targetVel.Unit * 140 end
+	end
+	local confused = visualTarget and _G.__ArooshHitFix and _G.__ArooshHitFix.isConfuserLike
+		and _G.__ArooshHitFix.isConfuserLike(visualTarget)
 	local pingSec = 0.08
 	pcall(function()
 		pingSec = math.clamp(Player:GetNetworkPing(), 0.04, 0.35)
 	end)
-	local predictedChase = targetPosition + Vector3.new(targetVel.X, targetVel.Y * 0.45, targetVel.Z) * (pingSec + 0.12)
+	-- Confuser: less prediction lead (jitter amplifies overshoot), stick to averaged body
+	local lead = confused and (pingSec * 0.45 + 0.04) or (pingSec + 0.12)
+	local predictedChase = targetPosition + Vector3.new(targetVel.X, targetVel.Y * (confused and 0.2 or 0.45), targetVel.Z) * lead
 	local direction = predictedChase - myPosition
 	local flatDirection = Vector3.new(direction.X, 0, direction.Z)
 	local realDist = (targetPosition - myPosition).Magnitude
+	-- Confuser: close the gap harder so touchinterest connects through spin
+	if confused and realDist > 6 then
+		-- bias direction toward live render so we don't lag behind average
+		local live = visualTarget.Position
+		pcall(function()
+			local ok, cf = pcall(visualTarget.GetRenderCFrame, visualTarget)
+			if ok and cf then live = cf.Position end
+		end)
+		local mix = targetPosition:Lerp(live, 0.5)
+		flatDirection = Vector3.new(mix.X - myPosition.X, 0, mix.Z - myPosition.Z)
+		predictedChase = mix
+	end
 
 	local baseSpeed = tonumber(speedValues and speedValues.CypherAimbotApproachSpeed) or 60
 	local chaseSpeed = toggleStates["Lagger Aimbot"] and 34 or (selectedMode == "Lagger" and 40 or baseSpeed)
@@ -6483,6 +6649,7 @@ if toggleStates["Medusa Counter"] then
 	-- close range: push harder so we don't orbit past them
 	if realDist < 25 then chaseSpeed = math.clamp(chaseSpeed * 1.18, 20, 140) end
 	if realDist < 12 then chaseSpeed = math.clamp(chaseSpeed * 1.12, 20, 140) end
+	if confused then chaseSpeed = math.clamp(chaseSpeed * 1.15, 20, 145) end
 
 	local horizontalVelocity = Vector3.zero
 	if flatDirection.Magnitude >= 0.05 then
@@ -6493,33 +6660,43 @@ if toggleStates["Medusa Counter"] then
 			horizontalVelocity = bodyFlat.Unit * (chaseSpeed * 0.85)
 		end
 	end
-	local verticalVelocity = (predictedChase.Y - myPosition.Y) * 16
-	verticalVelocity = math.clamp(verticalVelocity, -90, 125)
-	-- when target is airborne, bias upward harder
+	-- Soft vertical: lower gain + hard cap to stop launch/fling
+	local verticalVelocity = (predictedChase.Y - myPosition.Y) * 9
+	verticalVelocity = math.clamp(verticalVelocity, -55, 70)
 	if targetVel.Y > 12 or (targetPosition.Y - myPosition.Y) > 4 then
-		verticalVelocity = math.clamp(verticalVelocity + 18, -90, 130)
+		verticalVelocity = math.clamp(verticalVelocity + 10, -55, 78)
 	end
-	currentRoot.AssemblyLinearVelocity = Vector3.new(
-		horizontalVelocity.X,
-		verticalVelocity,
-		horizontalVelocity.Z
-	)
+	-- Anti-fling: lerp from current velocity, clamp delta + total magnitude
+	local curVel = currentRoot.AssemblyLinearVelocity
+	local desired = Vector3.new(horizontalVelocity.X, verticalVelocity, horizontalVelocity.Z)
+	local blended = curVel:Lerp(desired, 0.55)
+	local delta = blended - curVel
+	if delta.Magnitude > 55 then
+		blended = curVel + delta.Unit * 55
+	end
+	if blended.Magnitude > 145 then
+		blended = blended.Unit * 145
+	end
+	-- Kill wild upward spikes (classic fling signature)
+	if blended.Y > 85 then blended = Vector3.new(blended.X, 85, blended.Z) end
+	if blended.Y < -90 then blended = Vector3.new(blended.X, -90, blended.Z) end
+	currentRoot.AssemblyLinearVelocity = blended
 
-	-- Face target (CFrame + angular) so bat handle points at them
+	-- Face target with angular only (NO CFrame.lookAt — that causes flings)
 	local lookAt = Vector3.new(predictedChase.X, myPosition.Y, predictedChase.Z)
-	if (lookAt - myPosition).Magnitude > 0.08 then
-		pcall(function()
-			currentRoot.CFrame = CFrame.lookAt(myPosition, lookAt)
-		end)
-		local goalCFrame = CFrame.lookAt(myPosition, predictedChase)
-		local difference = currentRoot.CFrame:Inverse() * goalCFrame
-		local rx, ry, rz = difference:ToEulerAnglesXYZ()
-		rx = math.clamp(rx, -2.5, 2.5)
-		ry = math.clamp(ry, -2.5, 2.5)
-		rz = math.clamp(rz, -2.5, 2.5)
-		currentRoot.AssemblyAngularVelocity = currentRoot.CFrame:VectorToWorldSpace(
-			Vector3.new(rx * 48, ry * 48, rz * 48)
-		)
+	if (lookAt - myPosition).Magnitude > 0.15 then
+		local flatLook = Vector3.new(lookAt.X - myPosition.X, 0, lookAt.Z - myPosition.Z)
+		if flatLook.Magnitude > 0.1 then
+			local lookCF = CFrame.lookAt(myPosition, myPosition + flatLook)
+			local difference = currentRoot.CFrame:Inverse() * lookCF
+			local rx, ry, rz = difference:ToEulerAnglesXYZ()
+			rx = math.clamp(rx, -1.2, 1.2)
+			ry = math.clamp(ry, -1.8, 1.8)
+			rz = math.clamp(rz, -1.2, 1.2)
+			currentRoot.AssemblyAngularVelocity = currentRoot.CFrame:VectorToWorldSpace(
+				Vector3.new(rx * 22, ry * 28, rz * 22)
+			)
+		end
 	end
 
 	local swingNow = tick()
@@ -6550,7 +6727,9 @@ if toggleStates["Medusa Counter"] then
 	local char = Player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if root then
-	root.AssemblyLinearVelocity = Vector3.zero
+	-- soft stop — hard zero mid-motion flings
+	local v = root.AssemblyLinearVelocity
+	root.AssemblyLinearVelocity = Vector3.new(v.X * 0.2, math.clamp(v.Y * 0.3, -40, 40), v.Z * 0.2)
 	root.AssemblyAngularVelocity = Vector3.zero
 	end
 	local humanoid = char and char:FindFirstChildOfClass("Humanoid")
@@ -6791,6 +6970,9 @@ if toggleStates["Medusa Counter"] then
 	local targetHumanoid = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
 	if not targetRoot or not targetHumanoid or targetHumanoid.Health <= 0 then resetZurichTarget(); return end
 	local targetPos = targetRoot.Position
+	if _G.__ArooshHitFix and _G.__ArooshHitFix.stablePosition then
+		targetPos = _G.__ArooshHitFix.stablePosition(targetRoot) or targetPos
+	end
 	local safeDt = math.max(dt, 1 / 240)
 	if Z.lastTargetPos then
 	local rawVelocity = (targetPos - Z.lastTargetPos) / safeDt
@@ -7100,24 +7282,72 @@ if toggleStates["Medusa Counter"] then
 			local targetRoot = targetChar and targetChar:FindFirstChild("HumanoidRootPart")
 			local targetHumanoid = targetChar and targetChar:FindFirstChildOfClass("Humanoid")
 			if not targetRoot or not targetHumanoid or targetHumanoid.Health <= 0 then v2Reset(); return end
-			local targetPos = targetRoot.Position
+			-- CHAOS CONFUSER COUNTER: prefer render CF + averaged body, ignore spin velocity
+			local renderPos = targetRoot.Position
+			pcall(function()
+				local ok, cf = pcall(targetRoot.GetRenderCFrame, targetRoot)
+				if ok and cf then renderPos = cf.Position end
+			end)
+			local targetPos = renderPos
+			if _G.__ArooshHitFix and _G.__ArooshHitFix.stablePosition then
+				targetPos = _G.__ArooshHitFix.stablePosition(targetRoot) or targetPos
+			end
+			-- Detect Chaos-style confuser (spin / vibrate / velocity spoof)
+			local angMag = 0
+			pcall(function() angMag = targetRoot.AssemblyAngularVelocity.Magnitude end)
+			local liveVel = Vector3.zero
+			pcall(function() liveVel = targetRoot.AssemblyLinearVelocity end)
+			local confuserLike = angMag > 22 or liveVel.Magnitude > 160
+			if _G.__ArooshHitFix and _G.__ArooshHitFix.isConfuserLike then
+				confuserLike = confuserLike or _G.__ArooshHitFix.isConfuserLike(targetRoot)
+			end
+			V2._confuserLike = confuserLike
+			-- Body core (torso/head blend) — confuser usually only desyncs HRP
+			local bodyCore = targetPos
+			do
+				local torso = targetChar:FindFirstChild("UpperTorso") or targetChar:FindFirstChild("Torso")
+				local head = targetChar:FindFirstChild("Head")
+				local sum, n = targetPos, 1
+				if torso and torso:IsA("BasePart") then sum = sum + torso.Position; n = n + 1 end
+				if head and head:IsA("BasePart") then sum = sum + head.Position; n = n + 1 end
+				bodyCore = sum / n
+				if confuserLike then
+					-- Hard lock to body core when confuser is spinning HRP
+					targetPos = bodyCore:Lerp(renderPos, 0.25)
+				end
+			end
 			local safeDt = math.max(dt, 1 / 240)
 			if V2.lastTargetPos then
 				local rawVelocity = (targetPos - V2.lastTargetPos) / safeDt
+				-- Confuser: distrust insane velocity spikes from spin/desync
+				if confuserLike then
+					if rawVelocity.Magnitude > 90 then
+						rawVelocity = rawVelocity.Unit * 90
+					end
+					-- Prefer position-derived velocity over AssemblyLinearVelocity (often spoofed)
+					local horiz = Vector3.new(rawVelocity.X, 0, rawVelocity.Z)
+					if horiz.Magnitude > 70 then
+						horiz = horiz.Unit * 70
+						rawVelocity = Vector3.new(horiz.X, math.clamp(rawVelocity.Y, -80, 80), horiz.Z)
+					end
+				end
 				local velocityDelta = rawVelocity - V2.targetVelocity
-				if velocityDelta.Magnitude > V2CFG.MAX_VELOCITY_CHANGE then
-					rawVelocity = V2.targetVelocity + velocityDelta.Unit * V2CFG.MAX_VELOCITY_CHANGE
+				local maxChange = confuserLike and 90 or V2CFG.MAX_VELOCITY_CHANGE
+				if velocityDelta.Magnitude > maxChange then
+					rawVelocity = V2.targetVelocity + velocityDelta.Unit * maxChange
 				end
 				local horizontal = Vector3.new(rawVelocity.X, 0, rawVelocity.Z)
-				if horizontal.Magnitude > V2CFG.MAX_HORIZONTAL_VELOCITY then
-					horizontal = horizontal.Unit * V2CFG.MAX_HORIZONTAL_VELOCITY
+				local maxH = confuserLike and 70 or V2CFG.MAX_HORIZONTAL_VELOCITY
+				if horizontal.Magnitude > maxH then
+					horizontal = horizontal.Unit * maxH
 					rawVelocity = Vector3.new(horizontal.X, rawVelocity.Y, horizontal.Z)
 				end
 				v2Push(V2.accelerationHistory, (rawVelocity - V2.targetVelocity) / safeDt, 4)
 				v2Push(V2.velocityHistory, rawVelocity, 8)
 				v2Push(V2.verticalVelocityHistory, rawVelocity.Y, 5)
 				V2.targetVelocity = rawVelocity
-				V2.smoothedVelocity = V2.smoothedVelocity:Lerp(rawVelocity, V2CFG.VELOCITY_SMOOTHING)
+				local smooth = confuserLike and 0.45 or V2CFG.VELOCITY_SMOOTHING
+				V2.smoothedVelocity = V2.smoothedVelocity:Lerp(rawVelocity, smooth)
 			end
 			V2.lastTargetPos = targetPos
 			local airborne = targetHumanoid.FloorMaterial == Enum.Material.Air
@@ -7168,17 +7398,24 @@ if toggleStates["Medusa Counter"] then
 				end
 				V2.previousDirection = direction
 			end
+			local confuserLike = V2._confuserLike == true
 			local serverDelay = V2.currentPing + V2CFG.SERVER_TICKRATE
 			if quickTurn then serverDelay *= V2CFG.QUICK_DIRECTION_CHANGE_MULTIPLIER end
 			-- After TP down, shorten lead so we track the new floor pos
 			if tpDownActive then
 				serverDelay *= 0.35
 			end
+			-- Chaos confuser: almost no prediction lead (spin amplifies overshoot)
+			if confuserLike then
+				serverDelay *= 0.22
+			end
 			local predicted = targetPos + predictionVelocity * serverDelay
 			local acceleration = v2Avg(V2.accelerationHistory)
-			predicted += acceleration * V2CFG.ACCELERATION_PREDICTION_WEIGHT * (serverDelay * serverDelay * 0.5)
-			local predictionTime = V2CFG.PREDICTION_TIME * 1.1
-			if airborne then
+			if not confuserLike then
+				predicted += acceleration * V2CFG.ACCELERATION_PREDICTION_WEIGHT * (serverDelay * serverDelay * 0.5)
+			end
+			local predictionTime = confuserLike and (V2CFG.PREDICTION_TIME * 0.35) or (V2CFG.PREDICTION_TIME * 1.1)
+			if airborne and not confuserLike then
 				predicted += predictionVelocity * predictionTime
 				-- Gravity still applies, but hop boosts fight it
 				local gScale = (vy > 25) and 0.55 or 1
@@ -7187,25 +7424,31 @@ if toggleStates["Medusa Counter"] then
 				if tick() - (V2.lastHopTime or 0) < 0.25 then
 					predicted += Vector3.new(0, (V2CFG.HOP_PREDICT or 0.18) * math.max(vy, 30), 0)
 				end
-			else
+			elseif not confuserLike then
 				predicted += predictionVelocity * predictionTime
 			end
 			local flatPrediction = Vector3.new(predictionVelocity.X, 0, predictionVelocity.Z)
-			if flatPrediction.Magnitude > 1 and not tpDownActive then
+			if flatPrediction.Magnitude > 1 and not tpDownActive and not confuserLike then
 				predicted += flatPrediction.Unit * V2CFG.PREDICT_AHEAD
 			end
 			local realDist = (targetPos - root.Position).Magnitude
-			local lockNear = V2CFG.LOCK_BLEND_NEAR
-			local hrpPos = targetRoot.Position
+			local lockNear = confuserLike and 28 or V2CFG.LOCK_BLEND_NEAR
+			-- Prefer stable/render body for confuser, not raw HRP (often spoofed)
+			local hrpPos = targetPos
 			-- Height: track real Y hard (inf jump / TP down break pure prediction)
 			local aimY = hrpPos.Y
-			if airborne and not tpDownActive then
+			if confuserLike then
+				aimY = targetPos.Y
+			elseif airborne and not tpDownActive then
 				aimY = hrpPos.Y * 0.65 + predicted.Y * 0.35
 			elseif tpDownActive then
 				aimY = hrpPos.Y -- lock to body after TP down
 			end
 			local aimPos = Vector3.new(predicted.X, aimY, predicted.Z)
-			if tpDownActive then
+			if confuserLike then
+				-- Stick to body core — ignore predicted orbit
+				aimPos = Vector3.new(targetPos.X, aimY, targetPos.Z)
+			elseif tpDownActive then
 				local b = V2CFG.TP_DOWN_BLEND or 0.12
 				aimPos = hrpPos:Lerp(aimPos, b)
 			elseif realDist <= lockNear then
@@ -7217,7 +7460,7 @@ if toggleStates["Medusa Counter"] then
 			local toMeFlat = Vector3.new(toMe.X, 0, toMe.Z)
 			local enemyFlat = Vector3.new(predictionVelocity.X, 0, predictionVelocity.Z)
 			local orbiting = false
-			if toMeFlat.Magnitude > 1 and enemyFlat.Magnitude > 12 and realDist < 18 then
+			if not confuserLike and toMeFlat.Magnitude > 1 and enemyFlat.Magnitude > 12 and realDist < 18 then
 				local radial = toMeFlat.Unit
 				local tangential = enemyFlat - radial * enemyFlat:Dot(radial)
 				if tangential.Magnitude > enemyFlat.Magnitude * 0.65 then
@@ -7229,25 +7472,44 @@ if toggleStates["Medusa Counter"] then
 			local toBody = hrpPos - root.Position
 			local faceDir = toBody
 			if toTarget.Magnitude > 0.1 and not orbiting then
-				faceDir = toBody:Lerp(toTarget, 0.35)
+				faceDir = toBody:Lerp(toTarget, confuserLike and 0.15 or 0.35)
 			end
 			v2Rotate(root, faceDir.Magnitude > 0.1 and faceDir or toBody)
-			local swingCd = V2CFG.SWING_COOLDOWN
+			-- Hard face for confuser so bat handle points at body
+			if confuserLike and toBody.Magnitude > 0.05 then
+				pcall(function()
+					local look = Vector3.new(hrpPos.X, root.Position.Y, hrpPos.Z)
+					root.CFrame = CFrame.lookAt(root.Position, look)
+				end)
+			end
+			local swingCd = confuserLike and 0.022 or V2CFG.SWING_COOLDOWN
 			local activateDist = V2CFG.ACTIVATE_DISTANCE + math.clamp(V2.realPingMs / 35, 0, 10)
 			if airborne then activateDist += (V2CFG.AIR_ACTIVATE_BONUS or 6) end
 			if tpDownActive then activateDist += 4 end
+			if confuserLike then activateDist += 10 end
 			if realDist <= activateDist and tick() - V2.lastActivationTime >= swingCd then
-				-- Only spam bat when bat is in hand — never while Medusa is equipped
 				do
 					local spam = V2CFG.SWING_SPAM
 					if realDist <= V2CFG.CLOSE_RANGE then spam += 3 end
 					if V2.realPingMs >= 120 then spam += 2 end
 					if V2.realPingMs >= 220 then spam += 3 end
 					if V2.realPingMs >= 300 then spam += 3 end
-					-- HIT FIX: force bat equip then hard swing (touchinterest)
+					if confuserLike then spam += 6 end
+					-- Tiny micro-step only (was 2.2 studs — that flung)
+					if confuserLike and realDist > 3 and realDist < 22 then
+						pcall(function()
+							local step = toBody.Unit * math.min(0.55, realDist * 0.08)
+							root.CFrame = root.CFrame + Vector3.new(step.X, 0, step.Z)
+						end)
+					end
 					if _G.__ArooshHitFix and _G.__ArooshHitFix.hardSwing then
 						if not (_G.__ArooshHitFix.inMedusaGrace and _G.__ArooshHitFix.inMedusaGrace()) then
 							_G.__ArooshHitFix.hardSwing(bat, targetRoot, spam)
+							-- Second pass on torso/head for Chaos confuser HRP desync
+							if confuserLike then
+								local torso = targetChar:FindFirstChild("UpperTorso") or targetChar:FindFirstChild("Torso")
+								if torso then _G.__ArooshHitFix.hardSwing(bat, torso, math.floor(spam / 2)) end
+							end
 						end
 					elseif bat and bat.Parent == currentChar and not freezeOut then
 						for _ = 1, spam do pcall(bat.Activate, bat) end
@@ -7256,8 +7518,9 @@ if toggleStates["Medusa Counter"] then
 				V2.lastActivationTime = tick()
 			end
 			if toBody.Magnitude > V2CFG.MIN_FOLLOW_DISTANCE then
-				local speed = math.clamp(tonumber(speedValues.BatV2Speed) or V2CFG.FOLLOW_SPEED, 1, 140)
-				if realDist < 25 then speed = math.clamp(speed * 1.15, 1, 140) end
+				local speed = math.clamp(tonumber(speedValues.BatV2Speed) or V2CFG.FOLLOW_SPEED, 1, 130)
+				if realDist < 25 then speed = math.clamp(speed * 1.12, 1, 130) end
+				if confuserLike then speed = math.clamp(speed * 1.15, 1, 135) end
 				local moveDir = toTarget.Magnitude > 0.1 and toTarget or toBody
 				if orbiting then
 					moveDir = toBody
@@ -7265,23 +7528,38 @@ if toggleStates["Medusa Counter"] then
 					moveDir = toBody:Lerp(toTarget, 0.4)
 				end
 				local flatMove = Vector3.new(moveDir.X, 0, moveDir.Z)
+				local cur = root.AssemblyLinearVelocity
 				if flatMove.Magnitude < 0.05 then
-					root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y * 0.35, 0)
+					-- soft brake, never hard zero (hard zero mid-air flings)
+					root.AssemblyLinearVelocity = Vector3.new(cur.X * 0.55, math.clamp(cur.Y * 0.7, -60, 60), cur.Z * 0.55)
 				else
 					flatMove = flatMove.Unit
-					local cur = root.AssemblyLinearVelocity
 					local curFlat = Vector3.new(cur.X, 0, cur.Z)
+					local blend = orbiting and 0.72 or 0.62
 					if orbiting then
 						local along = flatMove * math.max(curFlat:Dot(flatMove), 0)
-						curFlat = along:Lerp(flatMove * speed, 0.9)
+						curFlat = along:Lerp(flatMove * speed, blend)
 					else
-						curFlat = curFlat:Lerp(flatMove * speed, 0.88)
+						curFlat = curFlat:Lerp(flatMove * speed, blend)
 					end
-					local vy = math.clamp((aimPos.Y - root.Position.Y) * 16, -95, 125)
-					root.AssemblyLinearVelocity = Vector3.new(curFlat.X, vy, curFlat.Z)
+					-- softer vertical chase — main fling source was *16 with ±125
+					local vy = math.clamp((aimPos.Y - root.Position.Y) * 8, -50, 65)
+					-- preserve some of current Y so jumps don't snap
+					vy = cur.Y * 0.35 + vy * 0.65
+					vy = math.clamp(vy, -70, 80)
+					local nextVel = Vector3.new(curFlat.X, vy, curFlat.Z)
+					local dlt = nextVel - cur
+					if dlt.Magnitude > 48 then
+						nextVel = cur + dlt.Unit * 48
+					end
+					if nextVel.Magnitude > 140 then
+						nextVel = nextVel.Unit * 140
+					end
+					root.AssemblyLinearVelocity = nextVel
 				end
 			else
-				root.AssemblyLinearVelocity = Vector3.new(0, root.AssemblyLinearVelocity.Y * 0.35, 0)
+				local cur = root.AssemblyLinearVelocity
+				root.AssemblyLinearVelocity = Vector3.new(cur.X * 0.5, math.clamp(cur.Y * 0.65, -55, 55), cur.Z * 0.5)
 			end
 		end)
 	end
@@ -8223,6 +8501,10 @@ if toggleStates["ESP Players"] then enableESP() end
 	do
 	local batV2Row = makeToggle(combatSection, "Bat V2", "Bat V2")
 	pcall(function() styleSmallToggle(batV2Row) end)
+	end
+	do
+	local hitCircleRow = makeToggle(combatSection, "Hit Circle", "Hit Circle")
+	pcall(function() styleSmallToggle(hitCircleRow) end)
 	end
 	pcall(styleSmallToggle, makeToggle(combatSection, "Lagger Aimbot", "Lagger Aimbot"))
 
@@ -9609,6 +9891,238 @@ local function stopTPBat()
 		tpBatState.heartbeat = RunService.Heartbeat:Connect(selectedHeartbeatStep)
 		-- Force an immediate heartbeat step once after starting so TP occurs promptly
 		task.spawn(function() pcall(selectedHeartbeatStep) end)
+	end
+
+
+	-- ==================== HIT CIRCLE (from Chaos · Combat) ====================
+	do
+		local hitCircleConn = nil
+		local ringPart = nil
+		local lastSwing = 0
+		local SWING_CD = 0.01
+		local HIT_RANGE = 9.5
+
+		local HIT_CIRCLE_COLORS = {
+			{ name = "Lime",   color = Color3.fromRGB(70, 255, 140) },
+			{ name = "Purple", color = Color3.fromRGB(168, 85, 255) },
+			{ name = "White",  color = Color3.fromRGB(255, 255, 255) },
+			{ name = "Red",    color = Color3.fromRGB(255, 60, 80) },
+			{ name = "Cyan",   color = Color3.fromRGB(60, 220, 255) },
+			{ name = "Yellow", color = Color3.fromRGB(255, 220, 60) },
+			{ name = "Orange", color = Color3.fromRGB(255, 140, 40) },
+			{ name = "Pink",   color = Color3.fromRGB(255, 105, 180) },
+			{ name = "Blue",   color = Color3.fromRGB(70, 130, 255) },
+		}
+		_G.__ArooshHitCircleColor = _G.__ArooshHitCircleColor
+			or (speedValues and speedValues.HitCircleColor)
+			or "Lime"
+
+		local function getHitCircleColor3()
+			local want = tostring(_G.__ArooshHitCircleColor or speedValues.HitCircleColor or "Lime")
+			for _, entry in ipairs(HIT_CIRCLE_COLORS) do
+				if entry.name:lower() == want:lower() then
+					return entry.color, entry.name
+				end
+			end
+			return HIT_CIRCLE_COLORS[1].color, HIT_CIRCLE_COLORS[1].name
+		end
+
+		local function cycleHitCircleColor()
+			local cur = tostring(_G.__ArooshHitCircleColor or "Lime")
+			local idx = 1
+			for i, entry in ipairs(HIT_CIRCLE_COLORS) do
+				if entry.name:lower() == cur:lower() then idx = i break end
+			end
+			local nextEntry = HIT_CIRCLE_COLORS[(idx % #HIT_CIRCLE_COLORS) + 1]
+			_G.__ArooshHitCircleColor = nextEntry.name
+			if speedValues then speedValues.HitCircleColor = nextEntry.name end
+			if ringPart and ringPart.Parent then ringPart.Color = nextEntry.color end
+			pcall(saveConfig)
+			print("[Aroosh] Hit Circle color:", nextEntry.name)
+			return nextEntry.name
+		end
+		_G.__ArooshCycleHitCircleColor = cycleHitCircleColor
+		_G.__ArooshGetHitCircleColorName = function()
+			local _, name = getHitCircleColor3()
+			return name
+		end
+
+		local function destroyRing()
+			if ringPart then pcall(function() ringPart:Destroy() end) ringPart = nil end
+		end
+
+		local function ensureRing()
+			local col = getHitCircleColor3()
+			if ringPart and ringPart.Parent then
+				ringPart.Color = col
+				return ringPart
+			end
+			destroyRing()
+			local p = Instance.new("Part")
+			p.Name = "ArooshHitCircle"
+			p.Anchored = true
+			p.CanCollide = false
+			p.CanQuery = false
+			p.CanTouch = false
+			p.Material = Enum.Material.Neon
+			p.Color = col
+			p.Transparency = 0.42
+			p.Shape = Enum.PartType.Cylinder
+			p.Size = Vector3.new(0.2, 30, 30)
+			p.CFrame = CFrame.new(0, -500, 0) * CFrame.Angles(0, 0, math.rad(90))
+			p.Parent = workspace
+			ringPart = p
+			return p
+		end
+
+		local function getBatTool()
+			if _G.__ArooshHitFix and _G.__ArooshHitFix.ensureBatEquipped then
+				local b = _G.__ArooshHitFix.ensureBatEquipped(Player)
+				if b then return b end
+			end
+			local char = Player.Character
+			if not char then return nil end
+			local equipped = char:FindFirstChildOfClass("Tool")
+			if equipped then
+				local n = equipped.Name:lower()
+				if n:find("bat", 1, true) and not n:find("medusa", 1, true) and not n:find("stone", 1, true) then
+					return equipped
+				end
+			end
+			local bp = Player:FindFirstChild("Backpack") or Player:FindFirstChildOfClass("Backpack")
+			local hum = char:FindFirstChildOfClass("Humanoid")
+			if bp then
+				for _, t in ipairs(bp:GetChildren()) do
+					if t:IsA("Tool") then
+						local n = t.Name:lower()
+						if n:find("bat", 1, true) and not n:find("medusa", 1, true) and not n:find("stone", 1, true) then
+							if hum then pcall(function() hum:EquipTool(t) end) end
+							return char:FindFirstChild(t.Name) or t
+						end
+					end
+				end
+			end
+			return nil
+		end
+
+		local function estimatePing()
+			local ping = 0.08
+			pcall(function()
+				ping = math.clamp(Player:GetNetworkPing(), 0.03, 0.35)
+			end)
+			return ping
+		end
+
+		local function bestTarget(root, radius)
+			local ping = estimatePing()
+			local bestRoot, bestDist, bestPred = nil, radius, nil
+			for _, plr in ipairs(Players:GetPlayers()) do
+				if plr ~= Player and plr.Character then
+					local th = plr.Character:FindFirstChildOfClass("Humanoid")
+					local tr = plr.Character:FindFirstChild("HumanoidRootPart")
+					if th and tr and th.Health > 0 then
+						local vel = Vector3.zero
+						pcall(function() vel = tr.AssemblyLinearVelocity end)
+						if vel.Magnitude > 140 then vel = vel.Unit * 140 end
+						local pred = tr.Position + vel * (ping + 0.05)
+						local delta = pred - root.Position
+						local flat = Vector3.new(delta.X, 0, delta.Z).Magnitude
+						local nowFlat = Vector3.new(tr.Position.X - root.Position.X, 0, tr.Position.Z - root.Position.Z).Magnitude
+						if nowFlat <= radius + 2 and flat <= bestDist then
+							bestDist = flat
+							bestRoot = tr
+							bestPred = pred
+						end
+					end
+				end
+			end
+			return bestRoot, bestDist, bestPred
+		end
+
+		local function stopHitCircle()
+			if hitCircleConn then hitCircleConn:Disconnect() hitCircleConn = nil end
+			destroyRing()
+		end
+
+		local function startHitCircle()
+			stopHitCircle()
+			hitCircleConn = RunService.Heartbeat:Connect(function()
+				if not toggleStates["Hit Circle"] then return end
+				local char = Player.Character
+				local root = char and char:FindFirstChild("HumanoidRootPart")
+				local hum = char and char:FindFirstChildOfClass("Humanoid")
+				if not root or not hum or hum.Health <= 0 then
+					destroyRing()
+					return
+				end
+				local radius = math.clamp(tonumber(speedValues.HitCircleRadius) or 15, 4, 40)
+				local ring = ensureRing()
+				local diameter = radius * 2
+				ring.Size = Vector3.new(0.15, diameter, diameter)
+				ring.Color = getHitCircleColor3()
+				ring.CFrame = CFrame.new(root.Position.X, root.Position.Y - 2.85, root.Position.Z)
+					* CFrame.Angles(0, 0, math.rad(90))
+
+				local targetRoot, flatDist, pred = bestTarget(root, radius)
+				if not targetRoot then return end
+
+				local aimPos = pred or targetRoot.Position
+				local look = aimPos - root.Position
+				local flat = Vector3.new(look.X, 0, look.Z)
+				if flat.Magnitude > 0.1 then
+					-- soft face: angular only to avoid fling
+					pcall(function()
+						local lookCF = CFrame.lookAt(root.Position, root.Position + flat.Unit)
+						local difference = root.CFrame:Inverse() * lookCF
+						local _, ry = difference:ToEulerAnglesXYZ()
+						ry = math.clamp(ry, -1.8, 1.8)
+						root.AssemblyAngularVelocity = root.CFrame:VectorToWorldSpace(Vector3.new(0, ry * 28, 0))
+					end)
+				end
+
+				local commit = math.min(HIT_RANGE, radius)
+				if flatDist > commit then return end
+
+				local bat = getBatTool()
+				if not bat then return end
+
+				local now = tick()
+				if now - lastSwing < SWING_CD then return end
+				lastSwing = now
+				if _G.__ArooshHitFix and _G.__ArooshHitFix.hardSwing then
+					_G.__ArooshHitFix.hardSwing(bat, targetRoot, 5)
+				else
+					pcall(function() bat:Activate() end)
+					task.defer(function() pcall(function() bat:Activate() end) end)
+					task.delay(0.03, function() pcall(function() if bat and bat.Parent then bat:Activate() end end) end)
+				end
+			end)
+		end
+
+		_G.__CrystalTrackStopper(stopHitCircle)
+		FeatureToggles["Hit Circle"] = function()
+		local on = not (toggleStates["Hit Circle"] == true)
+		toggleStates["Hit Circle"] = on
+		if FeaturePostToggle["Hit Circle"] then FeaturePostToggle["Hit Circle"](on) end
+		if toggleVisualUpdaters["Hit Circle"] then toggleVisualUpdaters["Hit Circle"]() end
+		pcall(saveConfig)
+	end
+		FeaturePostToggle["Hit Circle"] = function(active)
+			if active then
+				startHitCircle()
+				print("[Aroosh] Hit Circle ON (" .. tostring(_G.__ArooshHitCircleColor or "Lime") .. ")")
+			else
+				stopHitCircle()
+				print("[Aroosh] Hit Circle OFF")
+			end
+		end
+		_G.__CrystalTrackConn(Player.CharacterAdded:Connect(function()
+			if toggleStates["Hit Circle"] then
+				task.wait(0.3)
+				startHitCircle()
+			end
+		end))
+		if toggleStates["Hit Circle"] then startHitCircle() end
 	end
 
 	FeaturePostToggle["TP Bat"] = function(active)
@@ -16179,16 +16693,21 @@ local function customSpeedRow(parent, customSpeed, order)
 		speedValues.BatV2Speed = math.clamp(roundDecimal(value, 2) or value, 0.1, 140)
 		saveConfig()
 	end)
-	toggleRow(combat, "Lagger Aimbot", "Lagger Aimbot", toggleStates["Lagger Aimbot"], 5, true, function(on) setFeature("Lagger Aimbot", on) end)
-	toggleRow(combat, "Anti Bat", "Anti Bat", toggleStates["Anti Bat"], 6, true, function(on) setFeature("Anti Bat", on) end)
-	toggleRow(combat, "Ragdoll Counter", "Ragdoll Counter", toggleStates["Ragdoll Counter"], 7, false, function(on) setFeature("Ragdoll Counter", on) end)
-	sectionLabel(combat, "RAGDOLL", 8)
-	toggleRow(combat, "Anti Ragdoll", "Anti Ragdoll", toggleStates["Anti Ragdoll"], 9, false, function(on) setFeature("Anti Ragdoll", on) end)
-	toggleRow(combat, "Medusa Counter", "Medusa Counter", toggleStates["Medusa Counter"], 10, false, function(on) setFeature("Medusa Counter", on) end)
-	toggleRow(combat, "Anti Die", "Anti Die", toggleStates["Anti Die"], 11, false, function(on) setFeature("Anti Die", on) end)
-	sectionLabel(combat, "H/JEU", 12)
+	toggleRow(combat, "Hit Circle", "Hit Circle", toggleStates["Hit Circle"], 5, true, function(on) setFeature("Hit Circle", on) end)
+	inputRow(combat, "Hit Circle Radius", speedValues.HitCircleRadius or 15, 6, function(value)
+		speedValues.HitCircleRadius = math.clamp(roundDecimal(value, 2) or value, 4, 40)
+		saveConfig()
+	end)
+	toggleRow(combat, "Lagger Aimbot", "Lagger Aimbot", toggleStates["Lagger Aimbot"], 7, true, function(on) setFeature("Lagger Aimbot", on) end)
+	toggleRow(combat, "Anti Bat", "Anti Bat", toggleStates["Anti Bat"], 8, true, function(on) setFeature("Anti Bat", on) end)
+	toggleRow(combat, "Ragdoll Counter", "Ragdoll Counter", toggleStates["Ragdoll Counter"], 9, false, function(on) setFeature("Ragdoll Counter", on) end)
+	sectionLabel(combat, "RAGDOLL", 10)
+	toggleRow(combat, "Anti Ragdoll", "Anti Ragdoll", toggleStates["Anti Ragdoll"], 11, false, function(on) setFeature("Anti Ragdoll", on) end)
+	toggleRow(combat, "Medusa Counter", "Medusa Counter", toggleStates["Medusa Counter"], 12, false, function(on) setFeature("Medusa Counter", on) end)
+	toggleRow(combat, "Anti Die", "Anti Die", toggleStates["Anti Die"], 13, false, function(on) setFeature("Anti Die", on) end)
+	sectionLabel(combat, "H/JEU", 14)
 	-- H/Jeu usa un bind horizontal propio; no crear el bind inferior generico.
-	local _, tpBatUiRow = toggleRow(combat, "TP Bat", "TP Bat", toggleStates["TP Bat"], 13, false, function(on) setFeature("TP Bat", on) end)
+	local _, tpBatUiRow = toggleRow(combat, "TP Bat", "TP Bat", toggleStates["TP Bat"], 15, false, function(on) setFeature("TP Bat", on) end)
 	tpBatUiRow.ClipsDescendants = true
 
 	-- Mini toggle de configuración integrado en la fila visible de TP Bat.
