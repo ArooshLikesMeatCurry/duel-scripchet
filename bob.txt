@@ -155,22 +155,13 @@ do
 				firetouchinterest(handle, part, 1)
 			end)
 		end
+		-- Core parts only (full-body spray lagged hard)
 		bump(targetRoot)
 		local parent = targetRoot.Parent
 		if parent then
-			-- Full body spray — confusers desync HRP but limbs still touchable
-			for _, n in ipairs({
-				"HumanoidRootPart", "UpperTorso", "LowerTorso", "Torso", "Head",
-				"Left Arm", "Right Arm", "Left Leg", "Right Leg",
-				"LeftUpperArm", "RightUpperArm", "LeftLowerArm", "RightLowerArm",
-				"LeftHand", "RightHand", "LeftUpperLeg", "RightUpperLeg",
-				"LeftLowerLeg", "RightLowerLeg", "LeftFoot", "RightFoot",
-			}) do
-				bump(parent:FindFirstChild(n))
-			end
-			-- Any other BasePart on character (accessories rarely, but safe)
-			for _, d in ipairs(parent:GetChildren()) do
-				if d:IsA("BasePart") then bump(d) end
+			for _, n in ipairs({"UpperTorso", "Torso", "Head"}) do
+				local p = parent:FindFirstChild(n)
+				if p and p ~= targetRoot then bump(p) end
 			end
 		end
 	end
@@ -191,7 +182,13 @@ do
 		return bat.Parent == char and bat or bat
 	end
 	function H.hardSwing(bat, targetRoot, spam)
-		spam = spam or 5
+		-- Throttled swing: heavy multi-Activate + full-body firetouch was lagging client
+		spam = math.clamp(tonumber(spam) or 2, 1, 3)
+		local now = tick()
+		if H._lastSwingAt and (now - H._lastSwingAt) < 0.08 then
+			return false
+		end
+		H._lastSwingAt = now
 		local player = game:GetService("Players").LocalPlayer
 		local char = player and player.Character
 		H.recover(char)
@@ -201,16 +198,9 @@ do
 			local hum = char:FindFirstChildOfClass("Humanoid")
 			if hum then pcall(function() hum:EquipTool(bat) end) end
 		end
-		local confused = targetRoot and H.isConfuserLike(targetRoot)
-		if confused then spam = spam + 4 end
-		for _ = 1, spam do
-			pcall(function() bat:Activate() end)
-			H.fireTouch(bat, targetRoot)
-			-- second touch pass on confuser frames
-			if confused then H.fireTouch(bat, targetRoot) end
-			local remote = bat:FindFirstChildWhichIsA("RemoteEvent", true)
-			if remote then pcall(function() remote:FireServer() end) end
-		end
+		-- one activate + single HRP touch (no full-body spray, no remote spam)
+		pcall(function() bat:Activate() end)
+		H.fireTouch(bat, targetRoot)
 		return true
 	end
 	-- watch manual medusa equip
@@ -1265,11 +1255,12 @@ print("[Aroosh] Intro loaded · BANGLADESH ON TOP")
 	end
 
 	local speedValues = {
-	NormalBoost = 59,
+	-- KSK OP speed defaults
+	NormalBoost = 60,
 	NormalSteal = 29,
-	LaggerBoost = 40,
-	LaggerSteal = 20,
-	DesyncBoost = 59,
+	LaggerBoost = 15,
+	LaggerSteal = 24.5,
+	DesyncBoost = 60,
 	DesyncSteal = 29,
 	BypassPower = 300000,
 	BypassDepth = 296,
@@ -1295,9 +1286,9 @@ print("[Aroosh] Intro loaded · BANGLADESH ON TOP")
 	local skinChangerMode = "V1"
 	local selectedMode = "Normal"
 	local selectedIntroMusicIndex = 1
-	local normalSpeed = 59
-	local carrySpeed = 30
-	local laggerSpeed = 40
+	local normalSpeed = 60
+	local carrySpeed = 29
+	local laggerSpeed = 15
 	local speedToggled = false
 	local carrySpeedMode = "v1" -- "v1" = keybind mode, "v2" = toggle mode
 	local laggerEnabled = false
@@ -3086,19 +3077,25 @@ end
 	saveConfig()
 	end
 	local function getSelectedBoostSpeed()
+	-- KSK OP speed map
 	if toggleStates["Autoplay"] == true then
 		return tonumber(speedValues.AutoPlayBoost) or speedValues.NormalBoost or normalSpeed
 	end
+	local carrying = speedToggled or toggleStates["Carry Speed"]
+	if (selectedMode == "Lagger" or laggerEnabled) and carrying then
+		return tonumber(speedValues.LaggerSteal) or 24.5
+	end
 	if selectedMode == "Lagger" or laggerEnabled then
-	return speedValues.LaggerBoost or laggerSpeed
-	elseif selectedMode == "Desync" then
-	return speedValues.DesyncBoost or normalSpeed
+		return tonumber(speedValues.LaggerBoost) or laggerSpeed or 15
+	end
+	if selectedMode == "Desync" then
+		return tonumber(speedValues.DesyncBoost) or normalSpeed
 	end
 	for _, cs in ipairs(customSpeeds) do
-	if selectedMode == cs.name then return cs.boost end
+		if selectedMode == cs.name then return cs.boost end
 	end
-	return speedValues.NormalBoost or normalSpeed
-	end
+	return tonumber(speedValues.NormalBoost) or normalSpeed or 60
+end
 
 	-- ==================== ANTI RAGDOLL V2 ====================
 	local AntiRagdollV2 = {
@@ -3513,19 +3510,21 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 	end
 
 	local function getSelectedStealSpeed()
+	-- KSK OP carry speeds
 	if toggleStates["Autoplay"] == true then
 		return tonumber(speedValues.AutoPlaySteal) or speedValues.NormalSteal or carrySpeed
 	end
 	if selectedMode == "Lagger" or laggerEnabled then
-	return speedValues.LaggerSteal or carrySpeed
-	elseif selectedMode == "Desync" then
-	return speedValues.DesyncSteal or carrySpeed
+		return tonumber(speedValues.LaggerSteal) or 24.5
+	end
+	if selectedMode == "Desync" then
+		return tonumber(speedValues.DesyncSteal) or carrySpeed or 29
 	end
 	for _, cs in ipairs(customSpeeds) do
-	if selectedMode == cs.name then return cs.steal end
+		if selectedMode == cs.name then return cs.steal end
 	end
-	return speedValues.NormalSteal or carrySpeed
-	end
+	return tonumber(speedValues.NormalSteal) or carrySpeed or 29
+end
 
 	local function shouldUseStealSpeed(isStealing)
 	return speedToggled or (isStealing and toggleStates["Auto Carry Speed"])
@@ -3640,8 +3639,13 @@ if toggleStates["Anti Ragdoll"] then startAntiRagdoll() end
 			if u.Magnitude < 0.05 then return end
 			u = u.Unit
 			root.AssemblyLinearVelocity = Vector3.new(u.X * speed, y, u.Z * speed)
+			if s2State then
+				local vis = math.min(speed, 20)
+				s2State.v = Vector3.new(u.X * vis, y, u.Z * vis)
+			end
 		else
 			root.AssemblyLinearVelocity = Vector3.new(0, y, 0)
+			if s2State then s2State.v = Vector3.new(0, y, 0) end
 		end
 	end
 
@@ -6743,6 +6747,11 @@ if toggleStates["Medusa Counter"] then
 
 	FeaturePostToggle["Aimbot"] = function(active)
 	if active then
+			-- Prevent accidental lag: stop packet/bypass emitters when bat aim starts
+			pcall(function() if _G.CrystalLagger and _G.CrystalLagger.Stop then _G.CrystalLagger.Stop() end end)
+			pcall(function() if _G.CrystalBypass and _G.CrystalBypass.Stop then _G.CrystalBypass.Stop() end end)
+			pcall(function() if _G.__stopBypass then _G.__stopBypass() end end)
+
 	if _G.__stopSpeedBoost then _G.__stopSpeedBoost() end
 	if autoplayActive or toggleStates["Autoplay"] then
 	_G.__stopAutoplay()
@@ -6806,8 +6815,8 @@ if toggleStates["Medusa Counter"] then
 	AERIAL_VELOCITY_DECAY = 0.95,
 	MIN_AIRBORNE_TIME = 0.08,
 	FALLING_SPEED_THRESHOLD = -15,
-	SWING_COOLDOWN = 0.05,
-	SWING_SPAM = 4, -- multi-activate when in range
+	SWING_COOLDOWN = 0.12,
+	SWING_SPAM = 2, -- multi-activate when in range
 	CLOSE_RANGE = 10,
 	}
 	local zurichConn = nil
@@ -7565,6 +7574,11 @@ if toggleStates["Medusa Counter"] then
 	end
 	FeaturePostToggle["Bat V2"] = function(active)
 		if active then
+			-- Prevent accidental lag: stop packet/bypass emitters when bat aim starts
+			pcall(function() if _G.CrystalLagger and _G.CrystalLagger.Stop then _G.CrystalLagger.Stop() end end)
+			pcall(function() if _G.CrystalBypass and _G.CrystalBypass.Stop then _G.CrystalBypass.Stop() end end)
+			pcall(function() if _G.__stopBypass then _G.__stopBypass() end end)
+
 			if _G.__stopSpeedBoost then _G.__stopSpeedBoost() end
 			if autoplayActive or toggleStates["Autoplay"] then pcall(function() if _G.__stopAutoplay then _G.__stopAutoplay() end end) end
 			deactivateOtherAimbots("Bat V2")
@@ -7606,7 +7620,7 @@ if toggleStates["Medusa Counter"] then
 	if selectedMode ~= "Lagger" then selectMode("Lagger") end
 	if _G.CrystalLagger and _G.CrystalLagger.SetEnabled and _G.CrystalLagger.IsEnabled then
 	_G.__CrystalLaggerAimbotPreviousLagger = _G.CrystalLagger.IsEnabled() == true
-	pcall(_G.CrystalLagger.SetEnabled, true)
+	pcall(function() end) -- CrystalLagger network forced OFF
 	else
 	if _G.__openLaggerGUI then pcall(_G.__openLaggerGUI, false) end
 	task.spawn(function()
@@ -7614,7 +7628,7 @@ if toggleStates["Medusa Counter"] then
 	if not toggleStates["Lagger Aimbot"] then return end
 	if _G.CrystalLagger and _G.CrystalLagger.SetEnabled and _G.CrystalLagger.IsEnabled then
 	_G.__CrystalLaggerAimbotPreviousLagger = _G.CrystalLagger.IsEnabled() == true
-	pcall(_G.CrystalLagger.SetEnabled, true)
+	pcall(function() end) -- CrystalLagger network forced OFF
 	return
 	end
 	task.wait(0.1)
@@ -12844,9 +12858,8 @@ end)
 	end
 
 	local function startMainLag()
-	-- DISABLED: network lag thread (keep Lagger as speed mode only)
-	laggerStates.Main = false
-	return
+		laggerStates.Main = false
+		return
 	end
 
 	local function startLowEndLag()
