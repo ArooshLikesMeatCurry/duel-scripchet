@@ -4764,8 +4764,10 @@ local function startAutoplay()
     autoplayWPIdx = 1
     autoplayActive = true
     if autoplayConn then autoplayConn:Disconnect() end
+    local sawStealing = false
     autoplayConn = RunService.Heartbeat:Connect(function(dt)
         if not autoplayActive then return end
+        if LP:GetAttribute("Stealing") == true then sawStealing = true end
         local waypoints = (autoplayWaypointMode == "left") and autoLeftWaypoints or autoRightWaypoints
         -- Semi stops at the waypoint before carry/steal speed starts (idx 2).
         local stopIdx = (AUTO_PLAY_MODE == "Semi") and 2 or #waypoints
@@ -4775,6 +4777,10 @@ local function startAutoplay()
         if not char then return end
         local hrp = char:FindFirstChild("HumanoidRootPart")
         if not hrp then return end
+        if autoplayWPIdx > 2 and not sawStealing then
+            hrp.Velocity = _V3new(0, hrp.Velocity.Y, 0)
+            return
+        end
         local myPos = hrp.Position
         local targetXZ = _V3new(wp.X, 0, wp.Z)
         local myXZ = _V3new(myPos.X, 0, myPos.Z)
@@ -4789,7 +4795,7 @@ local function startAutoplay()
         else
             local dir = targetXZ - myXZ
             if dir.Magnitude > 0.001 then dir = dir.Unit end
-            local speed = (autoplayWPIdx > 2) and AP_CARRY_SPEED or AP_NORMAL_SPEED
+            local speed = (autoplayWPIdx > 2 and sawStealing) and AP_CARRY_SPEED or AP_NORMAL_SPEED
             speed = speed + 1
             if dXZ < 1.5 then speed = speed * _clamp(dXZ / 1.5, 0.6, 1) end
             speed = math.min(speed, dXZ / math.max(dt or 1 / 60, 1 / 240))
@@ -8118,35 +8124,31 @@ function runDropBrainrot()
     dropActive = true
     if dropBrainrotSetVisual then dropBrainrotSetVisual(true) end
     if mobSetDropBR then mobSetDropBR(false) end
-    local t0 = _tick()
-    if _dropConn then _dropConn:Disconnect() end
+
+    local startY = root.Position.Y
+    local started = _tick()
+    if _dropConn then _dropConn:Disconnect(); _dropConn = nil end
     _dropConn = RunService.Heartbeat:Connect(function()
-        local r = char and char:FindFirstChild("HumanoidRootPart")
-        if not r then
+        if LP.Character ~= char or not root.Parent or hum.Health <= 0 then
             if _dropConn then _dropConn:Disconnect(); _dropConn = nil end
             dropActive = false
             if dropBrainrotSetVisual then dropBrainrotSetVisual(false) end
             if mobSetDropBR then mobSetDropBR(false) end
             return
         end
-        if _tick() - t0 >= DROP_ASCEND_DURATION then
+        if _tick() - started >= DROP_ASCEND_DURATION then
             if _dropConn then _dropConn:Disconnect(); _dropConn = nil end
-            local rp = _RayParams_new()
-            rp.FilterDescendantsInstances = {char}
-            rp.FilterType = Enum.RaycastFilterType.Exclude
-            local rr = workspace:Raycast(r.Position, _V3new(0, -2000, 0), rp)
-            if rr then
-                local hum2 = char:FindFirstChildOfClass("Humanoid")
-                local off = ((hum2 and hum2.HipHeight) or 2) + (r.Size.Y / 2)
-                r.CFrame = _CFnew(r.Position.X, rr.Position.Y + off, r.Position.Z)
-                r.AssemblyLinearVelocity = _V3zero
-            end
+            local pos = root.Position
+            local _, yaw = root.CFrame:ToOrientation()
+            root.CFrame = _CFnew(pos.X, startY, pos.Z) * CFrame.Angles(0, yaw, 0)
+            root.AssemblyLinearVelocity = _V3zero
             dropActive = false
             if dropBrainrotSetVisual then dropBrainrotSetVisual(false) end
             if mobSetDropBR then mobSetDropBR(false) end
             return
         end
-        r.Velocity = _V3new(r.Velocity.X, DROP_ASCEND_SPEED, r.Velocity.Z)
+        local velocity = root.AssemblyLinearVelocity
+        root.AssemblyLinearVelocity = _V3new(velocity.X, DROP_ASCEND_SPEED, velocity.Z)
     end)
 end
 
@@ -9730,7 +9732,7 @@ function loadAllSettings()
         bodyLockRange = _clamp(num(data.bodyLockRange, 20), 5, 200)
         if bodyLockRangeBox then bodyLockRangeBox.Text = tostring(bodyLockRange) end
     end
-    dropMode = num(data.dropMode, 1)
+    dropMode = tonumber(data.dropMode) == 2 and 2 or 1
     stretchEnabled = boolOr(data.stretchEnabled, false)
     stretchFOV = num(data.stretchFOV, 120)
     BAT_AIMBOT_SPEED = num(data.batAimbotSpeed, BAT_AIMBOT_SPEED)
@@ -11716,6 +11718,13 @@ end
     end)
     setLaggerModeVisual(laggerToggled == true or laggerCarryToggled == true)
 
+    setAntiFlingVisual = mkToggle(speedPage, "Anti Fling", function(on)
+        antiFlingEnabled = on
+        if on then startAntiFling() else stopAntiFling() end
+        saveAllSettings()
+    end)
+    if setAntiFlingVisual then setAntiFlingVisual(antiFlingEnabled) end
+
     mkSect(speedPage, "Auto Movement")
     autoLeftSetVisual = mkToggle(speedPage, "Auto Left", function(on)
         autoLeftEnabled = on
@@ -11835,12 +11844,6 @@ end
     setAntiBatVisual = mkToggle(combatPage, "Anti Bat", function(on)
         if on then startAntiBat() else stopAntiBat() end
     end)
-    setAntiFlingVisual = mkToggle(combatPage, "Anti Fling", function(on)
-        antiFlingEnabled = on
-        if on then startAntiFling() else stopAntiFling() end
-        saveAllSettings()
-    end)
-    if setAntiFlingVisual then setAntiFlingVisual(antiFlingEnabled) end
     _G.__KSKOPFloatSetVisual = mkToggle(combatPage, "Float", function(on)
         if on then _G.__KSKOPFloat.enable() else _G.__KSKOPFloat.disable() end
         if mobSetFloat then mobSetFloat(on) end
