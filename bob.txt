@@ -1318,6 +1318,8 @@ TPBatState = TPBatState or {
     antiDieConnections = {},
 }
 TPBatState.enabled = false
+_G.__tpBatRange = tonumber(_G.__tpBatRange) or 100
+tpBatSetVisual = nil
 
 _bgAssetCache = _bgAssetCache or {}
 _bgAssetPending = _bgAssetPending or {}
@@ -4195,6 +4197,7 @@ DEFAULT_KB = {
     CarryToggle  = {kb = Enum.KeyCode.Q, gp = nil},
     LaggerMode   = {kb = Enum.KeyCode.R, gp = nil},
     BatV2        = {kb = Enum.KeyCode.V, gp = nil},
+    TPBat        = {kb = Enum.KeyCode.T, gp = nil},
     Float        = {kb = Enum.KeyCode.B, gp = nil},
     InstaReset   = {kb = Enum.KeyCode.G, gp = nil},
 }
@@ -4210,6 +4213,7 @@ KB = {
     CarryToggle  = {kb = DEFAULT_KB.CarryToggle.kb, gp = DEFAULT_KB.CarryToggle.gp},
     LaggerMode   = {kb = DEFAULT_KB.LaggerMode.kb, gp = DEFAULT_KB.LaggerMode.gp},
     BatV2        = {kb = DEFAULT_KB.BatV2.kb, gp = DEFAULT_KB.BatV2.gp},
+    TPBat        = {kb = DEFAULT_KB.TPBat.kb, gp = DEFAULT_KB.TPBat.gp},
     Float        = {kb = DEFAULT_KB.Float.kb, gp = DEFAULT_KB.Float.gp},
     InstaReset   = {kb = DEFAULT_KB.InstaReset.kb, gp = DEFAULT_KB.InstaReset.gp},
 }
@@ -4551,7 +4555,7 @@ setAntiBatVisual = nil
 setAntiFlingVisual = nil
 setESPVIsual = nil
 setESPLineVisual = nil
-mobSetAutoBat, mobSetAutoLeft, mobSetAutoRight, mobSetDropBR, mobSetTpDown, mobSetCarry, mobSetLagger1, mobSetLagger2, mobSetBatV2 = nil, nil, nil, nil, nil, nil, nil, nil, nil
+mobSetAutoBat, mobSetAutoLeft, mobSetAutoRight, mobSetDropBR, mobSetTpDown, mobSetCarry, mobSetLagger1, mobSetLagger2, mobSetBatV2, mobSetTPBat = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
 mobSetFloat = nil
 autoCarryEnabled = false
 autoCarryMode = "On Pick Up"
@@ -4752,7 +4756,36 @@ local function stopAutoplay(keepToggle)
 end
 _G.__stopAutoplay = stopAutoplay
 
-local function startAutoplay()
+-- Akatsuki-style: if currently stealing, Jump Drop first, then start path
+local function checkAndAutoDrop(after)
+    task.spawn(function()
+        if LP:GetAttribute("Stealing") == true then
+            -- force Jump Drop then wait until not stealing
+            local prevMode = dropMode
+            dropMode = 2 -- Jump Drop
+            pcall(function()
+                if not dropActive then
+                    executeDropWithToggle(function(v)
+                        if dropBrainrotSetVisual then dropBrainrotSetVisual(v) end
+                        if mobSetDropBR then mobSetDropBR(v) end
+                    end)
+                end
+            end)
+            local t0 = tick()
+            while LP:GetAttribute("Stealing") == true and tick() - t0 < 5 do
+                task.wait(0.05)
+            end
+            -- wait drop finish
+            t0 = tick()
+            while dropActive and tick() - t0 < 2 do task.wait(0.05) end
+            dropMode = prevMode
+        end
+        if after then pcall(after) end
+    end)
+end
+_G.__checkAndAutoDrop = checkAndAutoDrop
+
+local function beginAutoplayPath()
     if autoplayActive then stopAutoplay(true) end
     disableAllAimbots()
     if autoLeftEnabled then autoLeftEnabled = false; stopAutoLeft() end
@@ -4765,11 +4798,16 @@ local function startAutoplay()
     autoplayActive = true
     if autoplayConn then autoplayConn:Disconnect() end
     local sawStealing = false
+    -- Flow: go waypoints -> at brainrot (idx>2) WAIT for grab (Stealing) -> carry to base -> stop
     autoplayConn = RunService.Heartbeat:Connect(function(dt)
         if not autoplayActive then return end
+        if dropActive or _G.IsDropping then
+            local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+            if hrp then hrp.Velocity = _V3new(0, hrp.Velocity.Y, 0) end
+            return
+        end
         if LP:GetAttribute("Stealing") == true then sawStealing = true end
         local waypoints = (autoplayWaypointMode == "left") and autoLeftWaypoints or autoRightWaypoints
-        -- Semi stops at the waypoint before carry/steal speed starts (idx 2).
         local stopIdx = (AUTO_PLAY_MODE == "Semi") and 2 or #waypoints
         local wp = waypoints[autoplayWPIdx]
         if not wp then return end
@@ -4777,6 +4815,7 @@ local function startAutoplay()
         if not char then return end
         local hrp = char:FindFirstChild("HumanoidRootPart")
         if not hrp then return end
+        -- At brainrot pad: freeze and wait until grab completes
         if autoplayWPIdx > 2 and not sawStealing then
             hrp.Velocity = _V3new(0, hrp.Velocity.Y, 0)
             return
@@ -4788,7 +4827,13 @@ local function startAutoplay()
         if dXZ <= 1.1 then
             hrp.Velocity = _V3new(0, hrp.Velocity.Y, 0)
             if autoplayWPIdx >= stopIdx then
-                if LP:GetAttribute("Stealing") ~= true then stopAutoplay() end
+                -- Full mode: only stop once we reached base AND no longer need to wait for steal
+                if AUTO_PLAY_MODE == "Semi" then
+                    stopAutoplay()
+                elseif LP:GetAttribute("Stealing") ~= true then
+                    -- reached last waypoint without stealing ongoing -> done (delivered / idle)
+                    stopAutoplay()
+                end
                 return
             end
             autoplayWPIdx = autoplayWPIdx + 1
@@ -4801,6 +4846,14 @@ local function startAutoplay()
             speed = math.min(speed, dXZ / math.max(dt or 1 / 60, 1 / 240))
             hrp.Velocity = _V3new(dir.X * speed, hrp.Velocity.Y, dir.Z * speed)
         end
+    end)
+end
+
+local function startAutoplay()
+    -- Jump drop any held brainrot first, then path to next brainrot -> wait grab -> base
+    checkAndAutoDrop(function()
+        if not autoPlayEnabled then return end
+        beginAutoplayPath()
     end)
 end
 
@@ -9326,6 +9379,9 @@ function buildConfigTable()
         carryToggleKey = {kb = KB.CarryToggle.kb and KB.CarryToggle.kb.Name, gp = KB.CarryToggle.gp and KB.CarryToggle.gp.Name},
         laggerModeKey = {kb = KB.LaggerMode.kb and KB.LaggerMode.kb.Name, gp = KB.LaggerMode.gp and KB.LaggerMode.gp.Name},
         batV2Key = {kb = KB.BatV2.kb and KB.BatV2.kb.Name, gp = KB.BatV2.gp and KB.BatV2.gp.Name},
+        tpBatKey = {kb = KB.TPBat.kb and KB.TPBat.kb.Name, gp = KB.TPBat.gp and KB.TPBat.gp.Name},
+        tpBatEnabled = TPBatState and TPBatState.enabled == true,
+        tpBatRange = tonumber(_G.__tpBatRange) or 100,
         floatKey = {kb = KB.Float.kb and KB.Float.kb.Name, gp = KB.Float.gp and KB.Float.gp.Name},
         instaResetKey = {kb = KB.InstaReset.kb and KB.InstaReset.kb.Name, gp = KB.InstaReset.gp and KB.InstaReset.gp.Name},
         autoPlayEnabled = autoPlayEnabled == true, autoPlayMode = AUTO_PLAY_MODE,
@@ -9701,6 +9757,14 @@ function loadAllSettings()
     lk(KB.CarryToggle, data.carryToggleKey)
     lk(KB.LaggerMode, data.laggerModeKey)
     lk(KB.BatV2, data.batV2Key)
+    lk(KB.TPBat, data.tpBatKey)
+    if data.tpBatRange then _G.__tpBatRange = math.clamp(tonumber(data.tpBatRange) or 100, 5, 300) end
+    if data.tpBatEnabled == true and tpBatSetEnabled then
+        task.defer(function()
+            pcall(tpBatSetEnabled, true)
+            if tpBatSetVisual then tpBatSetVisual(true) end
+        end)
+    end
     lk(KB.Float, data.floatKey)
     lk(KB.InstaReset, data.instaResetKey)
     if data.mobileButtonPositions then savedButtonPositions = data.mobileButtonPositions end
@@ -10040,7 +10104,7 @@ end
 function getDefaultButtonPosition(btnName)
     local BTN_W, BTN_H = 80, 48
     local GAP = 8
-    local orderMap = { DropBR = 0, AutoLeft = 1, AutoBat = 2, AutoRight = 3, TpDown = 4, Carry = 5, Lagger1 = 6, Lagger2 = 7, BatV2 = 8, Float = 9, InstaReset = 10, AutoPlay = 11 }
+    local orderMap = { DropBR = 0, AutoLeft = 1, AutoBat = 2, AutoRight = 3, TpDown = 4, Carry = 5, Lagger1 = 6, Lagger2 = 7, BatV2 = 8, TPBat = 9, Float = 10, InstaReset = 11, AutoPlay = 12 }
     local order = orderMap[btnName] or 0
     local row = _floor(order / 2)
     local col = order % 2
@@ -10156,7 +10220,8 @@ local function tpBatTick()
         end
     end
 
-    if not closestPlayer or closestDistance > 100 then return end
+    local maxRange = tonumber(_G.__tpBatRange) or 100
+    if not closestPlayer or closestDistance > maxRange then return end
     local targetRoot = closestPlayer.Character:FindFirstChild("HumanoidRootPart")
     if not targetRoot then return end
 
@@ -11389,8 +11454,10 @@ end
         ["Float"] = KB.Float,
         ["Bypass Bat"] = KB.AutoBat,
         ["Bat"] = KB.BatV2,
+        ["TP Bat"] = KB.TPBat,
         ["Drop Brainrot"] = KB.DropBrainrot,
         ["TP Down"] = KB.TPFloor,
+        ["Insta Reset"] = KB.InstaReset,
     }
 
     local function mkToggle(page, txt, cb)
@@ -11887,6 +11954,26 @@ end
         _G.updateBatVersionUI = function(ver) refresh() end
         sv(_G.__KSKOPIsBatV2 and _G.__KSKOPIsBatV2() or false)
         refresh()
+    end
+
+    -- TP Bat (from Akatsuki): teleport-to-target + swing
+    tpBatSetVisual = mkToggle(combatPage, "TP Bat", function(on)
+        if tpBatSetEnabled then pcall(tpBatSetEnabled, on) end
+        if mobSetTPBat then pcall(mobSetTPBat, on) end
+        pcall(saveAllSettings, true)
+    end)
+    if TPBatState and TPBatState.enabled and tpBatSetVisual then
+        tpBatSetVisual(true)
+    end
+    do
+        local row = mkRow(combatPage, 42)
+        mkLabel(row, "TP Bat Range")
+        local box = mkBox(row, tonumber(_G.__tpBatRange) or 100, 50, 56, function(v)
+            if v and v > 0 then
+                _G.__tpBatRange = math.clamp(math.floor(v), 5, 300)
+            end
+        end)
+        _G.__tpBatRangeBox = box
     end
 
     autoBatSetVisual = mkToggle(combatPage, "Bypass Bat", function(on)
@@ -13331,8 +13418,8 @@ function createMobilePanel()
 
     local BTN_W, BTN_H = 60, 60
     local buttons = {}
-    local buttonNames = {"DropBR", "AutoLeft", "AutoBat", "AutoRight", "TpDown", "Carry", "Lagger1", "Lagger2", "BatV2", "InstaReset", "AutoPlay"}
-    local buttonTexts = {"DROP\nBR", "AUTO\nLEFT", "BYPASS\nBAT", "AUTO\nRIGHT", "TP\nDOWN", "CARRY\nMODE", "LAGGER\nNORMAL", "LAGGER\nCARRY", "BAT\nV2", "INSTA\nRESET", "AUTO\nPLAY"}
+    local buttonNames = {"DropBR", "AutoLeft", "AutoBat", "AutoRight", "TpDown", "Carry", "Lagger1", "Lagger2", "BatV2", "TPBat", "InstaReset", "AutoPlay"}
+    local buttonTexts = {"DROP\nBR", "AUTO\nLEFT", "BYPASS\nBAT", "AUTO\nRIGHT", "TP\nDOWN", "CARRY\nMODE", "LAGGER\nNORMAL", "LAGGER\nCARRY", "BAT\nV2", "TP\nBAT", "INSTA\nRESET", "AUTO\nPLAY"}
 
     local function createButton(name, text, order, isToggle, callback)
         local btn = Instance.new("TextButton", panel)
@@ -13589,6 +13676,14 @@ function createMobilePanel()
                 end
                 if _G.__KSKOPBatSetVisual then pcall(_G.__KSKOPBatSetVisual, _G.__KSKOPIsBatV2() == true) end
             end
+        elseif name == "TPBat" then
+            callback = function(setActive)
+                local on = not (TPBatState and TPBatState.enabled)
+                if tpBatSetEnabled then pcall(tpBatSetEnabled, on) end
+                setActive(on)
+                if tpBatSetVisual then pcall(tpBatSetVisual, on) end
+                pcall(saveAllSettings, true)
+            end
         end
         if name == "Float" then
             callback = function(setActive)
@@ -13607,6 +13702,7 @@ function createMobilePanel()
         if name == "Lagger1" then mobSetLagger1 = setActive end
         if name == "Lagger2" then mobSetLagger2 = setActive end
         if name == "BatV2" then mobSetBatV2 = setActive end
+        if name == "TPBat" then mobSetTPBat = setActive end
         if name == "AutoPlay" then mobSetAutoPlay = setActive end
     end
 
@@ -13627,6 +13723,9 @@ function createMobilePanel()
     if buttons.Lagger2 and buttons.Lagger2.setActive then buttons.Lagger2.setActive(laggerCarryToggled) end
     if buttons.BatV2 and buttons.BatV2.setActive then
         buttons.BatV2.setActive(_G.__KSKOPIsBatV2 and _G.__KSKOPIsBatV2() or false)
+    end
+    if buttons.TPBat and buttons.TPBat.setActive then
+        buttons.TPBat.setActive(TPBatState and TPBatState.enabled or false)
     end
     if buttons.Float and buttons.Float.setActive then
         buttons.Float.setActive(_G.__KSKOPFloatIsRunning and _G.__KSKOPFloatIsRunning() or false)
@@ -14301,6 +14400,13 @@ UIS.InputBegan:Connect(function(input, gpe)
             if _G.__KSKOPStartBatV2 then pcall(_G.__KSKOPStartBatV2) end
             if mobSetBatV2 then mobSetBatV2(true) end
         end
+        return
+    end
+    if kbMatch(KB.TPBat, kc) then
+        local on = not (TPBatState and TPBatState.enabled)
+        if tpBatSetEnabled then pcall(tpBatSetEnabled, on) end
+        if tpBatSetVisual then tpBatSetVisual(on) end
+        pcall(saveAllSettings, true)
         return
     end
     if kbMatch(KB.Float, kc) then
