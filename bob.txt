@@ -11320,19 +11320,6 @@ end
         l.TextStrokeTransparency = 0.55
         l.ZIndex = 8
 
-        local line = Instance.new("Frame", f)
-        line.Name = "SectLine"
-        line.Size = UDim2.new(0, 110, 0, 1)
-        line.Position = UDim2.new(1, -6, 0.5, 0)
-        line.AnchorPoint = Vector2.new(1, 0.5)
-        line.BackgroundColor3 = getThemeColor()
-        line.BorderSizePixel = 0
-        line.ZIndex = 8
-        local lineGrad = Instance.new("UIGradient", line)
-        lineGrad.Transparency = NumberSequence.new({
-            NumberSequenceKeypoint.new(0.00, 0.45),
-            NumberSequenceKeypoint.new(1.00, 1.00),
-        })
 
         return f
     end
